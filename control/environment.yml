@@ -1,0 +1,11 @@
+name: usrp
+channels:
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - tk
+  - numpy=1.26.4
+  - scipy=1.15.3
+  - pip:
+      - uhd==4.11.0.0
