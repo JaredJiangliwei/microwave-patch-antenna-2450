@@ -23,9 +23,18 @@ ONCE, CW, LOOP = "文字单次", "单频连续波", "循环文字"
 WINDOW = np.hanning(FFT).astype(np.float32)
 WINDOW /= WINDOW.sum()
 AIR_TX_GAIN = 38  # UHD gain in dB, not a calibrated transmit power
+RX_GAIN = 50
+GAIN_SPECS = (("TX", 89.75, 0.25), ("RX2", 76, 1))
 SYNC = np.unpackbits(np.frombuffer(bytes.fromhex("D3916BF245A7C85E"), np.uint8))
 PATTERN = SYNC.astype(float)*2-1
 TONE = np.exp(2j*np.pi*DEV/RATE*np.arange(SPS)).astype(np.complex64)
+
+
+def validate_gains(tx, rx):
+    for value, (name, maximum, step) in zip((tx, rx), GAIN_SPECS):
+        if not 0 <= value <= maximum or value % step:
+            raise ValueError(f"{name} 增益范围 0–{maximum:g} dB，步进 {step:g} dB。")
+    return tx, rx
 
 
 def modulate(payload):
@@ -83,8 +92,9 @@ def spectrum(iq):
     # RX LO is offset in hardware. Keep bin 0: a co-channel CW belongs there.
     windowed = blocks*WINDOW
     power = np.abs(np.fft.fft(windowed, axis=1))**2
-    db = lambda p: 10*np.log10(np.maximum(np.fft.fftshift(p), 1e-16))
-    return db(power.mean(axis=0)), db(power.max(axis=0))
+    # Max per bin over this block only, with no history across updates.
+    peak = np.fft.fftshift(power.max(axis=0))
+    return 10*np.log10(np.maximum(peak, 1e-16))
 
 
 def transmit(tx, t, wave, continuous, cancel, shutdown):
@@ -123,13 +133,16 @@ def transmit(tx, t, wave, continuous, cancel, shutdown):
 
 class Session:
     """One continuous receiver. USB I/O, DSP and Tk run independently."""
-    def __init__(self, mode, rx_hz=RX_CENTER, tx_hz=TX_CENTER):
+    def __init__(self, mode, rx_hz=RX_CENTER, tx_hz=TX_CENTER,
+                 tx_gain=AIR_TX_GAIN, rx_gain=RX_GAIN):
         if mode not in MODES:
             raise ValueError("未知模式")
         self.mode = mode
         if not all(70e6 <= f <= 6000e6 for f in (rx_hz, tx_hz)):
             raise ValueError("频率应在 70 到 6000 MHz 之间。")
         self.rx_hz, self.tx_hz = rx_hz, tx_hz
+        self.gain_request = (0, *validate_gains(tx_gain, rx_gain))
+        self.gain_state = None
         self.tx_cancel = Event()
         self.kind = ONCE
         self.stop = Event()
@@ -173,6 +186,23 @@ class Session:
         finally:
             self.stop.set()
 
+    def _apply_gains(self, radio):
+        revision, tx, rx = self.gain_request
+        validate_gains(tx, rx)
+        readback = [None, None]
+        for index, (side, value) in enumerate((("tx", tx), ("rx", rx))):
+            if side == "tx" and self.mode == RECEIVE:
+                continue
+            limits = getattr(radio, f"get_{side}_gain_range")(0)
+            if not limits.start() <= value <= limits.stop():
+                raise ValueError(f"{side.upper()} 当前支持 {limits.start():g}–{limits.stop():g} dB。")
+            if self.gain_state is None or self.gain_state[index+1] != value:
+                if side == "tx" and self.tx_busy:
+                    raise RuntimeError("请先停止发射再调整 TX 增益。")
+                getattr(radio, f"set_{side}_gain")(value, 0)
+            readback[index] = getattr(radio, f"get_{side}_gain")(0)
+        self.gain_state = (revision, *readback)
+
     def _stream(self):
         import uhd
         t = uhd.types
@@ -187,14 +217,13 @@ class Session:
         # Separate RX/TX LO leakage from each other and the wanted carrier.
         rx_offset = 250e3 if self.rx_hz <= 5999.75e6 else -250e3
         radio.set_rx_freq(t.TuneRequest(self.rx_hz, rx_offset), 0)
-        radio.set_rx_gain(50, 0)
         can_send = self.mode != RECEIVE
         if can_send:
             radio.set_tx_antenna("TX/RX", 0)
             radio.set_tx_rate(RATE, 0)
             tx_offset = -125e3 if self.tx_hz >= 70.125e6 else 125e3
             radio.set_tx_freq(t.TuneRequest(self.tx_hz, tx_offset), 0)
-            radio.set_tx_gain(AIR_TX_GAIN, 0)
+        self._apply_gains(radio)
         args = uhd.usrp.StreamArgs("fc32", "sc16")
         args.channels = [0]
         rx = radio.get_rx_stream(args)
@@ -216,7 +245,7 @@ class Session:
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 try:
-                    self._pump(rx, tx, t, pool)
+                    self._pump(rx, tx, t, pool, radio)
                 finally:
                     # Stop the TX loop before the executor waits on its worker.
                     self.tx_cancel.set()
@@ -225,23 +254,25 @@ class Session:
             end.stream_now = True
             rx.issue_stream_cmd(end)
 
-    def _pump(self, rx, tx, t, pool):
+    def _pump(self, rx, tx, t, pool, radio):
         pending = deque()
         tx_job = None
         md = t.RXMetadata()
         buf = np.empty((1, BLOCK), np.complex64)
         offset = 0
         decoder = Decoder() if self.mode != TRANSMIT else None
-        hold = None
         number = 0
 
         def analyze(block, parser):
-            live, peak = spectrum(block)
-            return live, peak, parser.feed(block) if parser is not None else []
+            return spectrum(block), parser.feed(block) if parser is not None else []
 
         # A single worker processes chunks in order. The other is free for TX.
         with ThreadPoolExecutor(max_workers=1) as dsp:
             while not self.stop.is_set():
+                if self.gain_request[0] != self.gain_state[0]:
+                    self._apply_gains(radio)
+                    if decoder is not None:
+                        decoder = Decoder()
                 if tx_job is not None and tx_job.done():
                     self.sent += int(tx_job.result())
                     self.tx_busy = False
@@ -256,15 +287,14 @@ class Session:
                             tx_job = pool.submit(transmit, tx, t, wave, continuous,
                                                  self.tx_cancel, self.stop)
                 while pending and pending[0].done():
-                    live, peak, frames = pending.popleft().result()
-                    hold = peak if hold is None else np.maximum(peak, hold-12*BLOCK/RATE)
+                    peak, frames = pending.popleft().result()
                     number += 1
                     for frame in frames:
                         self.received += 1
                         self.last_frame = frame
                         if frame == self.payload:
                             self.matches += 1
-                    self.plot = (number, live, hold)
+                    self.plot = (number, peak)
                 n = rx.recv(buf[:, offset:], md, 0.6)
                 if md.error_code == t.RXMetadataErrorCode.overflow:
                     self.drops += 1
@@ -286,5 +316,3 @@ class Session:
             if tx_job is not None:
                 self.sent += int(tx_job.result())
                 self.tx_busy = False
-
-

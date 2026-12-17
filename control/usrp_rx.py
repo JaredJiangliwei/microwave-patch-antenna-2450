@@ -2,8 +2,11 @@
 import tkinter as tk
 from tkinter import messagebox, ttk
 import numpy as np
-from usrp_modem import (Session, MODES, DUPLEX, RECEIVE, TRANSMIT, LIMIT, FFT,
-                        SERIAL, RX_CENTER, TX_CENTER, RATE, DEV, AIR_TX_GAIN, CW, LOOP, ONCE)
+from time import monotonic
+from usrp_process import WindowSession as Session
+from usrp_modem import (MODES, DUPLEX, RECEIVE, TRANSMIT, LIMIT, FFT,
+                        SERIAL, RX_CENTER, TX_CENTER, RATE, DEV, AIR_TX_GAIN, CW, LOOP, ONCE,
+                        RX_GAIN, GAIN_SPECS, validate_gains)
 
 BG = "#edf2f6"
 NAVY = "#102b44"
@@ -29,8 +32,8 @@ class App:
         self.active = None
         self.rx_hz, self.tx_hz = RX_CENTER, TX_CENTER
         root.title("USRP-2900  |  射频发射与中频接收")
-        root.geometry("985x750")
-        root.minsize(820,640)
+        root.geometry("985x765")
+        root.minsize(820,665)
         root.configure(bg=BG)
         root.option_add("*Font", (FONT, 10))
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -81,9 +84,24 @@ class App:
         self.apply_button.pack(side="left")
         self.lo = label(tune,"外部本振 1450 MHz",TEAL)
         self.lo.pack(side="right")
+        gain_row = row(body, pady=(6,0))
+        self.tx_gain = tk.StringVar(value=f"{AIR_TX_GAIN:g}")
+        self.rx_gain = tk.StringVar(value=f"{RX_GAIN:g}")
+        self.gain_entries = []
+        for var, (side, maximum, step) in zip((self.tx_gain, self.rx_gain), GAIN_SPECS):
+            label(gain_row, f"{side} 增益 dB", bold=True).pack(side="left")
+            field = ttk.Spinbox(gain_row, from_=0, to=maximum, increment=step,
+                                width=11, textvariable=var, justify="center")
+            field.pack(side="left", padx=(6,14))
+            field.bind("<Return>", lambda e:self.apply_gains())
+            self.gain_entries.append(field)
+        self.gain_button = button(gain_row,"应用增益",self.apply_gains,BLUE)
+        self.gain_button.pack(side="left")
+        self.gain_status = label(gain_row, "TX 0–89.75  /  RX2 0–76 dB", TEAL)
+        self.gain_status.pack(side="right")
         self.note = label(body, "选择模式启动频谱。外部信号源需单独设置，程序不会自动发射。")
         self.note.pack(fill="x", pady=(7,8))
-        self.canvas = tk.Canvas(body, bg=NAVY, height=310, highlightthickness=0)
+        self.canvas = tk.Canvas(body, bg=NAVY, height=175, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda e:self.draw())
         self.stats = label(body, "1 MS/s    ·    FFT 1024 点    ·    2-FSK    ·    ±62.5 kHz    ·    31.25 kbit/s")
@@ -134,6 +152,35 @@ class App:
         self.rx.insert("1.0",text)
         self.rx.config(state="disabled")
 
+    def read_gains(self):
+        try:
+            tx, rx = float(self.tx_gain.get()), float(self.rx_gain.get())
+        except ValueError:
+            messagebox.showwarning("增益无效", "请填写两个数字，单位为 dB。")
+            return None
+        try:
+            return validate_gains(tx, rx)
+        except ValueError as exc:
+            messagebox.showwarning("增益无效", str(exc))
+            return None
+
+    def apply_gains(self):
+        gains = self.read_gains()
+        if gains is None:
+            return
+        s = self.session
+        if s is None:
+            self.gain_status.config(text="已预设，启动模式后生效")
+        elif not s.stop.is_set():
+            try:
+                s.set_gains(*gains)
+            except ValueError as exc:
+                messagebox.showwarning("增益未修改", str(exc))
+                return
+            if not s.gains_ready:
+                self.gain_status.config(text="正在应用增益…")
+                self.send_button.config(state="disabled")
+
     def read_tuning(self):
         try:
             tx,rx = (round(float(v.get())*1e6) for v in (self.tx_input,self.rx_input))
@@ -165,9 +212,13 @@ class App:
         values = self.read_tuning()
         if values is None:
             return
+        gains = self.read_gains()
+        if gains is None:
+            return
         if self.session:
             if (self.session.mode == mode and not self.session.stop.is_set()
                     and values == (self.tx_hz,self.rx_hz)):
+                self.apply_gains()
                 return
             self.stop()
             self.next_mode = mode
@@ -186,7 +237,8 @@ class App:
         for m,b in self.buttons.items():
             b.config(bg=BLUE if mode==m else NAVY)
         self.stop_button.config(state="normal")
-        self.session = Session(mode, self.rx_hz, self.tx_hz)
+        self.gain_status.config(text="等待设备回读…")
+        self.session = Session(mode, self.rx_hz, self.tx_hz, *gains)
         self.session.worker.start()
 
     def stop(self):
@@ -206,7 +258,7 @@ class App:
     def tx_controls(self, busy):
         self.tx_stop.config(state="normal" if busy else "disabled")
         self.selector.config(state="disabled" if busy else "readonly")
-        for field in self.tune_entries+[self.apply_button]:
+        for field in self.tune_entries+[self.apply_button, self.gain_entries[0]]:
             field.config(state="disabled" if busy else "normal")
 
     def send(self):
@@ -219,21 +271,16 @@ class App:
         if values != (s.tx_hz,s.rx_hz):
             messagebox.showwarning("频率尚未应用","请先点击“应用频率”，待频谱恢复后再发射。")
             return
+        gains = self.read_gains()
+        if gains is None:
+            return
+        if gains != s.gains or not s.gains_ready:
+            messagebox.showwarning("增益尚未应用","请点击“应用增益”，待设备回读后再发射。")
+            return
         kind = self.kind.get()
         payload = self.entry.get("1.0","end-1c").encode()
         if kind != CW and not 1 <= len(payload) <= LIMIT:
             messagebox.showwarning("检查长度","请填写 1 到 512 个 UTF-8 字节。")
-            return
-        duration = "发送 3 帧" if kind==ONCE else "持续发射，直到手动停止"
-        if not messagebox.askyesno("确认本次发射",
-                f"TX {s.tx_hz/1e6:.10g} MHz   /   RX2 {s.rx_hz/1e6:.10g} MHz\n"
-                f"{kind}，{duration}。\n\n"
-                "请确认 TX/RX 接匹配的发射天线，RX2 接外部混频器中频输出。"
-                "禁止直接连接两个 USRP 端口，RX2 总输入须低于 −15 dBm。\n\n"
-                "请使用 USB 3.0，或为 USB 2.0 提供符合设备要求的额外供电。"
-                "请在允许发射的环境使用，内容为明文。\n\n"
-                f"发射增益 {AIR_TX_GAIN} dB。确认开始发射？",
-                default="no", icon="warning"):
             return
         if s is not self.session or s.stop.is_set():
             return
@@ -251,6 +298,7 @@ class App:
         s = self.session
         if s and not s.worker.is_alive():
             self.session = None
+            self.gain_status.config(text="TX 0–89.75  /  RX2 0–76 dB")
             self.tx_controls(False)
             if self.closing:
                 self.root.destroy()
@@ -269,8 +317,17 @@ class App:
                 self.start(mode)
             elif s.error:
                 messagebox.showerror("USRP 运行中断", s.error)
+        elif s and not s.stop.is_set() and s.plot is None:
+            elapsed = int(monotonic() - s.started)
+            self.status.config(text=f"正在启动 · {elapsed} 秒", fg=BLUE)
+            hint = "可点击全部停止取消" if elapsed < 8 else "仍在等待设备，请检查 USB 连接与供电，或点击全部停止"
+            self.stats.config(text=f"等待 RX2 首帧    ·    {hint}")
         elif s and not s.stop.is_set() and s.plot is not None:
             current = s.plot
+            if s.gains_ready:
+                _, tx, rx = s.gain_state
+                tx_text = "TX 关闭" if tx is None else f"TX {tx:g}"
+                self.gain_status.config(text=f"回读  {tx_text}  /  RX2 {rx:g} dB")
             if current is not self.plot:
                 self.plot = current
                 self.draw()
@@ -284,7 +341,7 @@ class App:
                 if s.last_frame is not None and self.frame is not s.last_frame:
                     self.frame = s.last_frame
                     self.output(self.frame.decode("utf-8","replace"))
-            self.send_button.config(state="normal" if s.mode!=RECEIVE and not s.tx_busy else "disabled")
+            self.send_button.config(state="normal" if s.mode!=RECEIVE and not s.tx_busy and s.gains_ready else "disabled")
             text = "仅接收，发射通道关闭。" if s.mode==RECEIVE else (
                 s.kind+"发射中" if s.tx_busy else "等待发射" if not s.sent else "已停发，继续监测")
             if s.mode==DUPLEX and s.payload is not None:
@@ -305,10 +362,9 @@ class App:
             return top+np.clip(-v,0,120)*(bottom-top)/120
         def text(a,b,label,color="#b6cdde",anchor="center"):
             c.create_text(a,b,text=label,fill=color,anchor=anchor,font=(FONT,9))
-        aqua,amber="#44e6c7","#ffbc63"
+        aqua = "#44e6c7"
         text(15,19,"RX2    /    dBFS", "white","w")
-        text(155,19,"实时均值",aqua,"w")
-        text(242,19,"短时峰值",amber,"w")
+        text(155,19,"实时峰值",aqua,"w")
         for level in range(0,-121,-20 if h>230 else -40):
             yy = y(level)
             c.create_line(left,yy,right,yy,fill="#294861")
@@ -323,13 +379,12 @@ class App:
         if self.plot is None:
             text(w/2,(top+bottom)/2, "选择模式，开始实时采样" if self.active is None else "等待 RX2 样本…","white")
             return
-        _,live,hold=self.plot
+        _,peak=self.plot
         f=np.fft.fftshift(np.fft.fftfreq(FFT,1/RATE))
-        best=int(np.argmax(live))
+        best=int(np.argmax(peak))
         state="最后一帧" if self.session is None else "当前峰值"
-        text(right,19,f"{state}    {(self.rx_hz+f[best])/1e6:.4f} MHz    {live[best]:.1f} dBFS","white","e")
-        for power,color in ((hold,amber),(live,aqua)):
-            c.create_line(*np.column_stack((x(f),y(power))).ravel(),fill=color,width=1.3)
+        text(right,19,f"{state}    {(self.rx_hz+f[best])/1e6:.4f} MHz    {peak[best]:.1f} dBFS","white","e")
+        c.create_line(*np.column_stack((x(f),y(peak))).ravel(),fill=aqua,width=1.3)
 
     def close(self):
         if self.session:
